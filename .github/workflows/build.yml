@@ -31,6 +31,13 @@ jobs:
         run: |
           pyinstaller --noconfirm --onefile --windowed --name "Excel_Merger_Pro" excel_merger.py
 
+      - name: Upload EXE Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Excel_Merger_Pro_Windows
+          path: dist/Excel_Merger_Pro.exe
+          if-no-files-error: true
+
       - name: Create GitHub Release
         if: startsWith(github.ref, 'refs/tags/')
         uses: softprops/action-gh-release@v2
