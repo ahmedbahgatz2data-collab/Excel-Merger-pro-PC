@@ -1,4 +1,5 @@
 import os
+import threading
 import tkinter as tk
 from tkinter import filedialog, messagebox
 import openpyxl
@@ -9,6 +10,7 @@ def merge_excel_files(
     output_name="merged_output.xlsx",
     add_source_col=True,
     merge_all_sheets=True,
+    progress_callback=None,
 ):
     if not folder_path or not os.path.isdir(folder_path):
         raise ValueError("يرجى اختيار مجلد صحيح أولاً.")
@@ -27,30 +29,37 @@ def merge_excel_files(
     if not files:
         raise FileNotFoundError("لم يتم العثور على ملفات .xlsx صالحة للدمج في هذا المجلد.")
 
-    combined_wb = openpyxl.Workbook()
-    combined_ws = combined_wb.active
-    combined_ws.title = "Merged"
+    combined_wb = openpyxl.Workbook(write_only=True)
+    combined_ws = combined_wb.create_sheet(title="Merged")
 
     header_written = False
     merged_sheets_count = 0
+    total_files = len(files)
 
     try:
-        for filename in files:
+        for idx, filename in enumerate(files, start=1):
+            if progress_callback:
+                progress_callback(f"جاري قراءة ({idx}/{total_files}): {filename}")
+
             file_path = os.path.join(folder_path, filename)
-            source_wb = openpyxl.load_workbook(file_path, data_only=False)
+            source_wb = openpyxl.load_workbook(file_path, read_only=True, data_only=False)
             try:
-                sheets_to_read = (
-                    [source_wb[name] for name in source_wb.sheetnames]
+                sheet_names = (
+                    source_wb.sheetnames
                     if merge_all_sheets
-                    else ([source_wb.active] if source_wb.active is not None else [])
+                    else ([source_wb.active.title] if source_wb.active is not None else [])
                 )
 
-                for source_ws in sheets_to_read:
-                    if source_ws.max_row == 0:
-                        continue
+                for sheet_name in sheet_names:
+                    source_ws = source_wb[sheet_name]
+                    rows_iter = source_ws.iter_rows(values_only=True)
 
-                    rows_iter = source_ws.iter_rows(min_row=1, values_only=True)
-                    header_row = next(rows_iter, None)
+                    header_row = None
+                    for row in rows_iter:
+                        if row and any(cell is not None for cell in row):
+                            header_row = row
+                            break
+
                     if header_row is None:
                         continue
 
@@ -65,12 +74,12 @@ def merge_excel_files(
 
                     added_rows = 0
                     for row in rows_iter:
-                        if any(cell is not None for cell in row):
+                        if row and any(cell is not None for cell in row):
                             prefix_values = []
                             if add_source_col:
                                 prefix_values.append(filename)
                             if merge_all_sheets:
-                                prefix_values.append(source_ws.title)
+                                prefix_values.append(sheet_name)
                             combined_ws.append(prefix_values + list(row))
                             added_rows += 1
 
@@ -82,18 +91,21 @@ def merge_excel_files(
         if not header_written:
             raise ValueError("الملفات الموجودة فارغة ولا تحتوي على بيانات لدمجها.")
 
+        if progress_callback:
+            progress_callback("جاري حفظ ملف الإخراج...")
+
         combined_wb.save(output_path)
     finally:
         combined_wb.close()
 
-    return output_path, len(files), merged_sheets_count
+    return output_path, total_files, merged_sheets_count
 
 
 class ExcelMergerApp:
     def __init__(self, root, default_folder=""):
         self.root = root
         self.root.title("Excel Merger Pro - ENG Ahmed Bahgat")
-        self.root.geometry("560x300")
+        self.root.geometry("560x310")
         self.root.resizable(False, False)
 
         tk.Label(root, text=":مجلد ملفات Excel", font=("Arial", 10, "bold")).pack(
@@ -141,7 +153,7 @@ class ExcelMergerApp:
             font=("Arial", 9),
         ).pack(anchor="e")
 
-        tk.Button(
+        self.merge_btn = tk.Button(
             root,
             text="دمج الملفات",
             command=self.run_merge,
@@ -149,7 +161,8 @@ class ExcelMergerApp:
             bg="#2e7d32",
             fg="white",
             height=2,
-        ).pack(pady=14, ipadx=20)
+        )
+        self.merge_btn.pack(pady=14, ipadx=20)
 
         self.status_var = tk.StringVar(value="جاهز")
         tk.Label(root, textvariable=self.status_var, font=("Arial", 9), fg="#444444").pack()
@@ -160,27 +173,48 @@ class ExcelMergerApp:
             self.folder_var.set(selected)
             self.status_var.set("تم اختيار المجلد")
 
+    def update_status(self, text):
+        self.root.after(0, lambda: self.status_var.set(text))
+
     def run_merge(self):
         folder_path = self.folder_var.get()
         output_name = self.output_var.get()
-        self.status_var.set("جاري الدمج...")
-        self.root.update_idletasks()
+        add_source = self.add_source_var.get()
+        all_sheets = self.all_sheets_var.get()
 
-        try:
-            output_path, files_count, sheets_count = merge_excel_files(
-                folder_path,
-                output_name,
-                add_source_col=self.add_source_var.get(),
-                merge_all_sheets=self.all_sheets_var.get(),
-            )
-            self.status_var.set(f"تم دمج {sheets_count} شيت من {files_count} ملف بنجاح")
-            messagebox.showinfo(
-                "تم بنجاح",
-                f"تم دمج {sheets_count} شيت من {files_count} ملف وحفظ النتيجة في:\n{output_path}",
-            )
-        except Exception as exc:
-            self.status_var.set("حدث خطأ أثناء الدمج")
-            messagebox.showerror("خطأ", str(exc))
+        self.merge_btn.config(state="disabled")
+        self.status_var.set("جاري الدمج...")
+
+        def worker():
+            try:
+                output_path, files_count, sheets_count = merge_excel_files(
+                    folder_path,
+                    output_name,
+                    add_source_col=add_source,
+                    merge_all_sheets=all_sheets,
+                    progress_callback=self.update_status,
+                )
+                self.root.after(
+                    0,
+                    lambda: self._on_success(output_path, files_count, sheets_count),
+                )
+            except Exception as exc:
+                self.root.after(0, lambda: self._on_error(str(exc)))
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _on_success(self, output_path, files_count, sheets_count):
+        self.merge_btn.config(state="normal")
+        self.status_var.set(f"تم دمج {sheets_count} شيت من {files_count} ملف بنجاح")
+        messagebox.showinfo(
+            "تم بنجاح",
+            f"تم دمج {sheets_count} شيت من {files_count} ملف وحفظ النتيجة في:\n{output_path}",
+        )
+
+    def _on_error(self, error_msg):
+        self.merge_btn.config(state="normal")
+        self.status_var.set("حدث خطأ أثناء الدمج")
+        messagebox.showerror("خطأ", error_msg)
 
 
 if __name__ == "__main__":
